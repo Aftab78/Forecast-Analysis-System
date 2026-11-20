@@ -112,7 +112,7 @@ export default function Dashboard({ currentTransactionId, refreshKey, onOpenFore
       <div className="alert info">
         📂 No transactions yet. A transaction is created from the uploaded data and the forecasting scenario
         (models selected) when you run a forecast in the{' '}
-        <button className="link-button" onClick={onOpenForecasting}>Forecasting</button> tab.
+        <button className="link-button" onClick={onOpenForecasting}>Model Execution</button> page.
       </div>
     )
   }
@@ -127,9 +127,8 @@ export default function Dashboard({ currentTransactionId, refreshKey, onOpenFore
   return (
     <>
       <div className="dashboard-header">
-        <h2>Dashboard</h2>
         <label className="field transaction-select">
-          <span className="field-label">Transaction</span>
+          <span className="field-label">Forecast run (transaction)</span>
           <select value={selected ?? ''} onChange={(e) => setSelected(e.target.value)}>
             {transactions.map((tr) => (
               <option key={tr.transactionId} value={tr.transactionId}>{transactionLabel(tr)}</option>
@@ -327,7 +326,7 @@ function DashboardView({ series, valueColumn, forecast, onOpenForecasting }) {
             {onOpenForecasting ? (
               <>
                 <span className="muted">Run a forecast to see model KPIs.</span>
-                <button className="button secondary" onClick={onOpenForecasting}>📈 Go to Forecasting</button>
+                <button className="button secondary" onClick={onOpenForecasting}>Go to Model Execution</button>
               </>
             ) : <span className="muted">No forecast was stored for this transaction.</span>}
           </div>
@@ -472,7 +471,7 @@ function DashboardView({ series, valueColumn, forecast, onOpenForecasting }) {
           {onOpenForecasting ? (
             <>
               🔮 Fitted, forecast and model comparison charts appear here after you run a forecast in the{' '}
-              <button className="link-button" onClick={onOpenForecasting}>Forecasting</button> tab.
+              <button className="link-button" onClick={onOpenForecasting}>Model Execution</button> page.
             </>
           ) : '🔮 No forecast was stored for this transaction, so only the data view is available.'}
         </div>
