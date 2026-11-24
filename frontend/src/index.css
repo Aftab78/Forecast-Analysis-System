@@ -154,7 +154,7 @@ a { color: var(--brand); }
 .layout { display: flex; min-height: 100vh; }
 
 .sidebar {
-  width: 236px;
+  width: 256px;
   flex-shrink: 0;
   background: linear-gradient(180deg, var(--sidebar) 0%, var(--sidebar-end) 100%);
   border-right: 1px solid var(--border);
@@ -173,7 +173,7 @@ a { color: var(--brand); }
   align-items: center;
   gap: 12px;
   width: 100%;
-  padding: 10px 20px 10px 22px;
+  padding: 10px 16px 10px 20px;
   border: none;
   background: transparent;
   color: var(--text);
