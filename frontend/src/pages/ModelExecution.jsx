@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '../api.js'
+import { fmt } from '../components/charts.jsx'
 import Icon from '../components/Icon.jsx'
 import { Card, CheckList, Empty, ErrorBox, Loading, Ring, Status } from '../components/ui.jsx'
 
@@ -7,6 +8,8 @@ export default function ModelExecution({ sessionId, version, active, onResult, r
   const [options, setOptions] = useState(null)
   const [loadedVersion, setLoadedVersion] = useState(null)
   const [periods, setPeriods] = useState(3)
+  const [useSplit, setUseSplit] = useState(true)
+  const [testSize, setTestSize] = useState(20)
   const [selected, setSelected] = useState({})
   const [result, setResult] = useState(null)
   const [loading, setLoading] = useState(false)
@@ -15,6 +18,8 @@ export default function ModelExecution({ sessionId, version, active, onResult, r
   const [elapsed, setElapsed] = useState(0)
   const [lastRun, setLastRun] = useState(null)
   const [error, setError] = useState(null)
+  const [progress, setProgress] = useState(null)   // per-model status of the current / last run
+  const runIdRef = useRef(null)
 
   // Model suggestions depend on the cleaned data, so reload them when it changes
   useEffect(() => {
@@ -29,9 +34,11 @@ export default function ModelExecution({ sessionId, version, active, onResult, r
         if (cancelled) return
         setOptions(res)
         setPeriods(res.periods.default)
+        setTestSize(res.split.default)
         setSelected((prev) => Object.fromEntries(Object.entries(res.modelGroups).map(
           ([group, models]) => [group, (prev[group] ?? []).filter((m) => models.includes(m))])))
         setLoadedVersion(version)
+        setProgress(null)
       })
       .catch((e) => { if (!cancelled) setError(e.message) })
       .finally(() => { if (!cancelled) setLoading(false) })
@@ -47,21 +54,41 @@ export default function ModelExecution({ sessionId, version, active, onResult, r
     return () => clearInterval(id)
   }, [running, startedAt])
 
+  // While a run is in progress, poll the per-model status so completed models show up one by one
+  useEffect(() => {
+    if (!running || !sessionId) return
+    let cancelled = false
+    const poll = () => api.forecastProgress(sessionId)
+      .then((p) => { if (!cancelled && p.runId === runIdRef.current) setProgress(p) })
+      .catch(() => {})   // transient poll failures are fine; the forecast request reports real errors
+    poll()
+    const id = setInterval(poll, 1000)
+    return () => { cancelled = true; clearInterval(id) }
+  }, [running, sessionId])
+
   const models = Object.values(selected).flat()
 
   const run = async () => {
+    const runId = `${Date.now()}-${Math.random().toString(36).slice(2)}`
+    runIdRef.current = runId
     setRunning(true)
     setStartedAt(Date.now())
     setElapsed(0)
     setError(null)
+    setProgress({ runId, status: 'running', total: models.length, completed: 0,
+      models: models.map((m) => ({ model: m, status: 'queued' })) })
     const t0 = Date.now()
     try {
-      setResult(await api.forecast(sessionId, periods, models))
+      setResult(await api.forecast(sessionId, periods, models, splitOk ? testSize : 0, runId))
       setLastRun({ seconds: Math.round((Date.now() - t0) / 1000), models: models.length })
     } catch (e) {
       setError(e.message)
     } finally {
       setRunning(false)
+      // One last read so the list shows the final state of every model (done / failed)
+      api.forecastProgress(sessionId)
+        .then((p) => { if (p.runId === runIdRef.current) setProgress(p) })
+        .catch(() => {})
     }
   }
 
@@ -77,6 +104,16 @@ export default function ModelExecution({ sessionId, version, active, onResult, r
   }
 
   const status = running ? 'running' : result ? 'done' : error ? 'failed' : 'idle'
+  const total = progress?.total || models.length
+  const completed = progress?.completed ?? 0
+  const ringPct = total ? Math.round((completed / total) * 100) : 0
+
+  // Same rounding as _test_rows() in api.py
+  const nObs = options.observations
+  const testRows = Math.max(1, Math.floor((nObs * testSize) / 100 + 0.5))
+  const trainRows = nObs - testRows
+  const splitPossible = nObs - Math.max(1, Math.floor((nObs * options.split.min) / 100 + 0.5)) >= options.split.minTrain
+  const splitOk = useSplit && splitPossible && trainRows >= options.split.minTrain
 
   return (
     <>
@@ -111,6 +148,39 @@ export default function ModelExecution({ sessionId, version, active, onResult, r
             </label>
           </div>
 
+          <div className="horizon">
+            <h4>Train / Test Split</h4>
+            <label className="field checkbox-field">
+              <input type="checkbox" checked={useSplit && splitPossible} disabled={running || !splitPossible}
+                onChange={(e) => setUseSplit(e.target.checked)} />
+              Hold out the most recent periods as a test set
+            </label>
+            {!splitPossible ? (
+              <p className="muted small">
+                Only {nObs} periods of history, which is too short to split (training needs at least {options.split.minTrain}).
+              </p>
+            ) : useSplit && (
+              <label className="field">
+                <span className="field-label">Test size: <strong>{testSize}%</strong></span>
+                <input type="range" min={options.split.min} max={options.split.max} step={5} value={testSize}
+                  disabled={running} onChange={(e) => setTestSize(Number(e.target.value))} />
+                <span className="range-scale"><span>{options.split.min}%</span><span>{options.split.max}%</span></span>
+                <div className="split-bar" aria-hidden="true">
+                  <span className="split-train" style={{ flexGrow: Math.max(trainRows, 0) }}>Train {trainRows}</span>
+                  <span className="split-test" style={{ flexGrow: testRows }}>Test {testRows}</span>
+                </div>
+                {trainRows < options.split.minTrain ? (
+                  <span className="muted small">Training needs at least {options.split.minTrain} periods. Lower the test size.</span>
+                ) : (
+                  <span className="muted small">
+                    Models train on the first {trainRows} periods and forecast the last {testRows} to measure Test MAPE.
+                    The final forecast is then trained on all {nObs} periods, so runs take about twice as long.
+                  </span>
+                )}
+              </label>
+            )}
+          </div>
+
           <div className="run-row">
             <button className="button primary lg" disabled={running || models.length === 0} onClick={run}>
               {running ? <><span className="spinner light" /> Running…</> : <><Icon name="play" size={16} /> Run Forecast Model</>}
@@ -123,8 +193,9 @@ export default function ModelExecution({ sessionId, version, active, onResult, r
         <div className="stack">
           <Card title="Training Status" icon="clock">
             <div className="training">
-              <Ring size={110} stroke={14} value={status === 'done' ? 100 : 0} spinning={running}
-                label={status === 'done' ? '100%' : running ? `${elapsed}s` : '0%'} />
+              <Ring size={110} stroke={14} value={status === 'done' ? 100 : ringPct}
+                spinning={running && completed === 0}
+                label={status === 'done' ? '100%' : running ? `${completed}/${total}` : '0%'} />
               <div className="training-info">
                 <strong>
                   {status === 'running' && 'Training in progress…'}
@@ -132,11 +203,15 @@ export default function ModelExecution({ sessionId, version, active, onResult, r
                   {status === 'failed' && 'Training failed'}
                   {status === 'idle' && 'Ready to train'}
                 </strong>
-                <span>Models: {running || !lastRun ? models.length : lastRun.models}</span>
+                <span>
+                  Models: {progress ? `${completed} / ${total} completed` : models.length}
+                </span>
                 <span>Horizon: {periods} period{periods === 1 ? '' : 's'}</span>
+                <span>Split: {splitOk ? `${trainRows} train / ${testRows} test` : 'off (all data)'}</span>
                 <span>{running ? `Elapsed: ${elapsed}s` : lastRun ? `Duration: ${lastRun.seconds}s` : 'Duration: –'}</span>
               </div>
             </div>
+            {progress?.models?.length > 0 && <ModelProgressList models={progress.models} />}
           </Card>
           <RecentRuns refreshKey={refreshKey} />
         </div>
@@ -153,6 +228,40 @@ export default function ModelExecution({ sessionId, version, active, onResult, r
         </div>
       )}
     </>
+  )
+}
+
+const pctText = (v) => (v === null || v === undefined ? null : `${fmt(v, 2)}%`)
+
+// One row per selected model: queued → training → done (with its MAPE) or failed
+function ModelProgressList({ models }) {
+  return (
+    <ul className="model-progress">
+      {models.map((m) => {
+        const runs = m.runsTotal > 1 ? ` · run ${Math.min(m.runsDone + 1, m.runsTotal)}/${m.runsTotal}` : ''
+        const seconds = m.seconds !== null && m.seconds !== undefined ? `${fmt(m.seconds, 0)}s` : ''
+        let meta
+        if (m.status === 'done') {
+          const score = pctText(m.TestMAPE) ? `Test MAPE ${pctText(m.TestMAPE)}` : pctText(m.MAPE) ? `MAPE ${pctText(m.MAPE)}` : ''
+          meta = [score, seconds].filter(Boolean).join(' · ')
+        } else if (m.status === 'training') meta = `Training… ${seconds}${runs}`
+        else if (m.status === 'failed') meta = 'Failed'
+        else meta = 'Queued'
+        return (
+          <li key={m.model} className={`mp-row ${m.status}`} title={m.error ?? undefined}>
+            <span className="mp-icon" aria-hidden="true">
+              {m.status === 'done' ? <Icon name="check" size={14} />
+                : m.status === 'training' ? <span className="spinner" />
+                : m.status === 'failed' ? '✕' : '○'}
+            </span>
+            <span className="mp-name">
+              {m.model}{m.name && m.name !== m.model && <span className="muted"> ({m.name})</span>}
+            </span>
+            <span className="mp-meta">{meta}</span>
+          </li>
+        )
+      })}
+    </ul>
   )
 }
 

@@ -45,7 +45,9 @@ export const api = {
   anomaly: (sessionId, strategy) => postJson('/anomaly', { sessionId, strategy }),
   analysis: (sessionId) => request(`/analysis/${sessionId}`),
   forecastOptions: (sessionId) => request(`/forecast/options/${sessionId}`),
-  forecast: (sessionId, periods, models) => postJson('/forecast', { sessionId, periods, models }),
+  forecast: (sessionId, periods, models, testSize = 0, runId = null) =>
+    postJson('/forecast', { sessionId, periods, models, testSize, runId }),
+  forecastProgress: (sessionId) => request(`/forecast/progress/${sessionId}`),
   transactions: () => request('/transactions'),
   transactionDashboard: (transactionId) => request(`/transactions/${encodeURIComponent(transactionId)}/dashboard`),
 }

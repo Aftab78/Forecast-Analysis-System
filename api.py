@@ -5,24 +5,26 @@ Each endpoint mirrors one tab of the Streamlit app (app.py / app_pages/*) and re
 same model and data-handling functions. Per-upload state that Streamlit kept in
 st.session_state is kept here in an in-memory store keyed by a session id.
 
+Every endpoint is async: blocking work (pandas, model training, SQLite, Excel) runs in a worker
+thread, so one long forecast never blocks other requests. Each forecasting model is also its own
+service under /api/models/{model} (see the `services` package; interactive docs at /docs).
+
 Run:  uvicorn api:app --port 8000
 """
 import io
-import math
 import uuid
-from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
 import numpy as np
 import pandas as pd
 from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from scipy.stats import gaussian_kde
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from statsmodels.tsa.seasonal import seasonal_decompose
 from statsmodels.tsa.stattools import acf, pacf
 
@@ -30,9 +32,13 @@ from missing_handler import mean_case, median_case, mode_case, forward_fill_case
 from missing_handler import linear_interpolation_case, k_nearest_case, random_forest_case, choose_best_method
 from holtwinter import additive
 from model_selection import forecast_model_selection_algorithm
-from models import cal_mape, evaluate_arima_order, evaluate_sarima_order
-from models import ARIMA_Model, SARIMA_Model, Holt_Winters_Model, RFR_Model, XGBR_Model, Voting_Model, SVR_Model
-from models import CNN_Model, RNN_Model, LSTM_Model, PROPHET_Model, Lagllama_Model, Lagllama_Model_Tuned
+from models import Holt_Winters_Model
+from services.base import ModelInput
+from services.common import MIN_TRAIN_ROWS, TEST_SIZE_DEFAULT, TEST_SIZE_MAX, TEST_SIZE_MIN
+from services.common import clean as _clean, data_period as _data_period, series as _series
+from services.forecasting import ForecastInputError, ModelExecutionError, run_forecast, runs_per_model
+from services.progress import ForecastProgress
+from services.registry import ROUTERS, SPECS, catalog
 import transactions_db
 
 ROOT = Path(__file__).parent
@@ -56,6 +62,8 @@ MULTIVARIATE_MODELS = {
 
 app = FastAPI(title="Time Series Forecasting System API")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+for _router in ROUTERS:   # POST /api/models/{model}: one service per forecasting model
+    app.include_router(_router)
 
 
 @app.middleware("http")
@@ -75,27 +83,6 @@ transactions_db.init_db()
 
 # ---------------------------------------------------------------- helpers
 
-def _clean(obj):
-    """Make numpy / pandas values JSON-safe (NaN and inf become null)."""
-    if isinstance(obj, dict):
-        return {str(k): _clean(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple, np.ndarray, pd.Series, pd.Index)):
-        return [_clean(v) for v in list(obj)]
-    if isinstance(obj, (pd.Timestamp, datetime)):
-        return obj.strftime("%Y-%m-%d") if not pd.isna(obj) else None
-    if isinstance(obj, np.generic):
-        obj = obj.item()
-    if isinstance(obj, float) and (math.isnan(obj) or math.isinf(obj)):
-        return None
-    if obj is pd.NaT:
-        return None
-    return obj
-
-
-def _series(index, values):
-    return _clean([{"date": d, "value": v} for d, v in zip(index, values)])
-
-
 def _session(sid):
     if sid not in SESSIONS:
         raise HTTPException(404, "Session not found. Please upload the data again.")
@@ -106,14 +93,6 @@ def _require(state, key, message):
     if state.get(key) is None:
         raise HTTPException(400, message)
     return state[key]
-
-
-def _data_period(time_freq):
-    if time_freq == 'MS':
-        return 12
-    if time_freq == 'D':
-        return 7
-    return 1
 
 
 def _period_config(time_freq):
@@ -129,37 +108,6 @@ def _iqr_bounds(values):
     q3 = values.quantile(0.75)
     iqr = q3 - q1
     return q1 - 1.5 * iqr, q3 + 1.5 * iqr
-
-
-def _remark(mape):
-    if mape <= 20:
-        return "Good"
-    if mape <= 30:
-        return "Satisfactory"
-    return "Unsatisfactory"
-
-
-def _demand_metrics(actual, fitted):
-    """Demand-planning metrics on the fitted (in-sample) period.
-
-    WMAPE = sum|A - F| / sum|A| * 100, Bias % = sum(F - A) / sum(A) * 100 (+ = over-forecast),
-    Tracking Signal = sum(A - F) / MAD (+ = under-forecast).
-    """
-    n = min(len(actual), len(fitted))
-    a = np.asarray(actual, dtype=float)[:n]
-    f = np.asarray(fitted, dtype=float)[:n]
-    mask = np.isfinite(a) & np.isfinite(f)
-    a, f = a[mask], f[mask]
-    if len(a) == 0:
-        return {"WMAPE": None, "Bias": None, "TrackingSignal": None}
-    errors = a - f
-    abs_actual = np.abs(a).sum()
-    mad = np.abs(errors).mean()
-    return {
-        "WMAPE": np.abs(errors).sum() / abs_actual * 100 if abs_actual else None,
-        "Bias": (f - a).sum() / a.sum() * 100 if a.sum() else None,
-        "TrackingSignal": errors.sum() / mad if mad else 0.0,
-    }
 
 
 def _pct_change(now, before):
@@ -203,6 +151,7 @@ def _model_kpis(model, actual):
     return {
         "MAE": k["MAE"], "MAPE": k["MAPE"], "RMSE": k["RMSE"], "R2": k["R2"], "Remark": k["Remark"],
         "WMAPE": wmape, "Bias": bias, "TrackingSignal": ts,
+        "TrainMAPE": k.get("TrainMAPE"), "TestMAPE": k.get("TestMAPE"),
         "WMAPEStatus": _band(wmape, [(lambda v: v < 15, "Excellent"), (lambda v: v <= 25, "Good")],
                              "Needs improvement" if wmape is not None else None),
         "BiasStatus": _band(bias, [(lambda v: v > 5, "Over-forecast"), (lambda v: v < -5, "Under-forecast")],
@@ -219,13 +168,17 @@ def _model_kpis(model, actual):
 # ---------------------------------------------------------------- sidebar: template + upload + selection
 
 @app.get("/api/template")
-def download_template():
+async def download_template():
     return FileResponse(TEMPLATE_PATH, media_type="text/csv", filename="data_template.csv")
 
 
 @app.post("/api/upload")
 async def upload(file: UploadFile = File(...)):
     content = await file.read()
+    return await run_in_threadpool(_ingest_upload, file.filename, content)
+
+
+def _ingest_upload(filename, content):
     try:
         raw = pd.read_csv(io.BytesIO(content))
     except Exception as e:
@@ -254,7 +207,7 @@ async def upload(file: UploadFile = File(...)):
     else:
         info.update({"valueColumn": columns[-1], "featureOptions": []})
 
-    upload_id = transactions_db.create_upload(file.filename, content, raw, info)
+    upload_id = transactions_db.create_upload(filename, content, raw, info)
     sid = uuid.uuid4().hex
     SESSIONS[sid] = {"raw": raw, "info": info, "upload_id": upload_id}
     return _clean({"sessionId": sid, **info})
@@ -269,7 +222,11 @@ class SelectRequest(BaseModel):
 
 
 @app.post("/api/select")
-def select(req: SelectRequest):
+async def select(req: SelectRequest):
+    return await run_in_threadpool(_select, req)
+
+
+def _select(req: SelectRequest):
     state = _session(req.sessionId)
     info = state["info"]
     data = state["raw"].copy()
@@ -311,7 +268,11 @@ class MissingRequest(BaseModel):
 
 
 @app.post("/api/missing")
-def handle_missing(req: MissingRequest):
+async def handle_missing(req: MissingRequest):
+    return await run_in_threadpool(_handle_missing, req)
+
+
+def _handle_missing(req: MissingRequest):
     state = _session(req.sessionId)
     data = _require(state, "data", "Please upload data first.").copy()
     value_column = state["info"]["valueColumn"]
@@ -347,7 +308,11 @@ class AnomalyRequest(BaseModel):
 
 
 @app.post("/api/anomaly")
-def handle_anomaly(req: AnomalyRequest):
+async def handle_anomaly(req: AnomalyRequest):
+    return await run_in_threadpool(_handle_anomaly, req)
+
+
+def _handle_anomaly(req: AnomalyRequest):
     state = _session(req.sessionId)
     data = _require(state, "missing_handled_data", "Please handle missing values first.").copy()
     value_column = state["info"]["valueColumn"]
@@ -385,7 +350,11 @@ def _correlogram(fn, values, nlags):
 
 
 @app.get("/api/analysis/{sid}")
-def analysis(sid: str):
+async def analysis(sid: str):
+    return await run_in_threadpool(_analysis, sid)
+
+
+def _analysis(sid: str):
     state = _session(sid)
     data = _require(state, "cleaned_data", "Please clean data in the 'Anomaly Handling' tab.").copy()
     value_column = state["info"]["valueColumn"]
@@ -436,8 +405,18 @@ def analysis(sid: str):
 
 # ---------------------------------------------------------------- tab 5: forecasting
 
+@app.get("/api/models")
+async def list_model_services():
+    """Every forecasting model service and its endpoint."""
+    return catalog()
+
+
 @app.get("/api/forecast/options/{sid}")
-def forecast_options(sid: str):
+async def forecast_options(sid: str):
+    return await run_in_threadpool(_forecast_options, sid)
+
+
+def _forecast_options(sid: str):
     state = _session(sid)
     data = _require(state, "cleaned_data", "Please clean data in the 'Anomaly Handling' tab.")
     info, features = state["info"], state["features"]
@@ -452,6 +431,8 @@ def forecast_options(sid: str):
         "suggested": suggested,
         "periods": _period_config(state["time_freq"]),
         "modelGroups": MULTIVARIATE_MODELS if multivariate else UNIVARIATE_MODELS,
+        "observations": len(data),
+        "split": {"min": TEST_SIZE_MIN, "max": TEST_SIZE_MAX, "default": TEST_SIZE_DEFAULT, "minTrain": MIN_TRAIN_ROWS},
     })
 
 
@@ -459,111 +440,70 @@ class ForecastRequest(BaseModel):
     sessionId: str
     periods: int
     models: List[str]
-
-
-def _run_models(model_type, forecast_periods, data, value_column, date_column, value_columns, time_freq):
-    """Port of the run_model() closure in app_pages/forecasting.py."""
-    data_period = _data_period(time_freq)
-    end_date_obj = datetime.strptime(data.index[-1].strftime('%d-%m-%Y'), '%d-%m-%Y')
-    results = []  # (model name, forecast, fitted, lag-llama metrics or None)
-
-    if "Holt-Winters" in model_type:
-        contains_zero = (data[value_column] <= 0).any()
-        forecast, model_fit = Holt_Winters_Model(forecast_periods, data[value_column],
-                                                 'add' if contains_zero else 'mul', data_period)
-        results.append(('HWADD' if contains_zero else 'HWMUL', forecast, model_fit.fittedvalues, None))
-    if "ARIMA" in model_type:
-        best_pqd = evaluate_arima_order(data[value_column])
-        forecast, model_fit = ARIMA_Model(forecast_periods, data[value_column], best_pqd)
-        results.append(('ARIMA', forecast, model_fit.fittedvalues, None))
-    if "SARIMA" in model_type:
-        best_pdq, best_seasonal_pdq = evaluate_sarima_order(data[value_column], data_period)
-        forecast, model_fit = SARIMA_Model(forecast_periods, data[value_column], best_pdq, best_seasonal_pdq)
-        results.append(('SARIMA', forecast, model_fit.fittedvalues, None))
-    if "Random Forest" in model_type:
-        forecast, _, fitted = RFR_Model(forecast_periods, end_date_obj, data, value_column, date_column, value_columns)
-        results.append(('Random Forest', forecast, fitted, None))
-    if "SV Regression" in model_type:
-        forecast, _, fitted = SVR_Model(forecast_periods, end_date_obj, data, value_column, date_column)
-        results.append(('SV Regression', forecast, fitted, None))
-    if "XGboost Regression" in model_type:
-        forecast, _, fitted = XGBR_Model(forecast_periods, end_date_obj, data, value_column, date_column, value_columns)
-        results.append(('XGboost Regression', forecast, fitted, None))
-    if "Voting Regression" in model_type:
-        forecast, _, fitted = Voting_Model(forecast_periods, end_date_obj, data, value_column, date_column, value_columns)
-        results.append(('Voting Regression', forecast, fitted, None))
-    if "LSTM" in model_type:
-        forecast, _, fitted = LSTM_Model(forecast_periods, end_date_obj, data, value_column, date_column, value_columns)
-        results.append(('LSTM', forecast, fitted, None))
-    if "Lagllama" in model_type:
-        forecast, _, fitted, mae, mape, rmse = Lagllama_Model(forecast_periods, end_date_obj, data, value_column,
-                                                              date_column, time_freq)
-        results.append(('Lag-llama', forecast, fitted, (mae, mape, rmse)))
-    if "Lagllama_Tuned" in model_type:
-        forecast, _, fitted, mae, mape, rmse = Lagllama_Model_Tuned(forecast_periods, end_date_obj, data, value_column,
-                                                                    date_column, time_freq)
-        results.append(('Lag-llama-Tuned', forecast, fitted, (mae, mape, rmse)))
-    if "PROPHET" in model_type:
-        forecast, _, fitted = PROPHET_Model(forecast_periods, end_date_obj, data, value_column, date_column, time_freq,
-                                            value_columns=value_columns)
-        results.append(('PROPHET', forecast, fitted, None))
-    if "CNN" in model_type:
-        forecast, _, fitted = CNN_Model(forecast_periods, end_date_obj, data, value_column, date_column)
-        results.append(('CNN', forecast, fitted, None))
-    if "RNN" in model_type:
-        forecast, _, fitted = RNN_Model(forecast_periods, end_date_obj, data, value_column, date_column)
-        results.append(('RNN', forecast, fitted, None))
-    return results
+    testSize: float = 0  # % of the history held out as a test set; 0 = train on all data only
+    runId: Optional[str] = None  # client-chosen id, echoed by /api/forecast/progress so stale runs are ignored
 
 
 @app.post("/api/forecast")
-def forecast(req: ForecastRequest):
+async def forecast(req: ForecastRequest):
     state = _session(req.sessionId)
     data = _require(state, "cleaned_data", "Please clean data in the 'Anomaly Handling' tab.").copy()
-    info, features, time_freq = state["info"], state["features"], state["time_freq"]
-    date_column, value_column = info["dateColumn"], info["valueColumn"]
-    if not req.models:
-        raise HTTPException(400, "Select at least one model.")
-    if time_freq is None:
-        raise HTTPException(400, "Could not infer the time frequency of the data, so forecast dates cannot be built.")
+    info = state["info"]
+    unknown = [m for m in req.models if m not in SPECS]
+    if unknown:
+        raise HTTPException(400, f"Unknown model(s): {', '.join(unknown)}")
+    inp = ModelInput(data, info["valueColumn"], info["dateColumn"], state["features"], state["time_freq"])
+    progress = ForecastProgress(req.runId, req.models, runs_per_model(len(data), req.testSize))
+    state["progress"] = progress
 
+    # All selected models (and their train/test runs) train concurrently in worker threads;
+    # each model reports to `progress` as soon as it completes (polled via /api/forecast/progress)
     try:
-        results = _run_models(req.models, req.periods, data, value_column, date_column, features, time_freq)
-    except Exception as e:
+        result = await run_forecast([SPECS[m] for m in req.models], inp, req.periods, req.testSize, progress)
+        # Excel export + transaction storage are blocking I/O: keep them off the event loop too
+        response = await run_in_threadpool(_store_forecast, state, req, inp, result)
+    except ForecastInputError as e:
+        progress.finish(str(e))
+        raise HTTPException(400, str(e))
+    except ModelExecutionError as e:
+        progress.finish(str(e))
         raise HTTPException(500, f"Model execution failed: {e}")
+    except Exception as e:
+        progress.finish(str(e))
+        raise
+    progress.finish()
+    return response
 
-    actual = data[value_column]
-    forecast_index = pd.date_range(start=data.index[-1] + pd.DateOffset(1), periods=req.periods, freq=time_freq)
+
+@app.get("/api/forecast/progress/{sid}")
+async def forecast_progress(sid: str):
+    """Per-model status of the session's current (or last) forecast run, for the Training Status card."""
+    progress = _session(sid).get("progress")
+    if progress is None:
+        return {"runId": None, "status": "idle", "error": None, "elapsed": 0, "total": 0, "completed": 0, "models": []}
+    return _clean(progress.snapshot())
+
+
+def _store_forecast(state, req, inp, result):
+    data, value_column, features = inp.data, inp.value_column, inp.features
+    actual = inp.y
     label_columns = [c for c in data.columns if c != value_column and c not in features][:3]
+    models_out = [m.record for m in result.models]
 
-    models_out, download_frames = [], []
-    for m_name, fc, fitted, lag_metrics in results:
-        fc = np.asarray(fc, dtype=float).ravel()
-        fitted = np.asarray(fitted, dtype=float).ravel()
-        if lag_metrics is not None:
-            mae, mape, rmse = lag_metrics
-            r2 = 1 - (mape / 100)
-        else:
-            mae = mean_absolute_error(actual, fitted)
-            mape = cal_mape(actual, fitted, len(fitted))
-            rmse = np.sqrt(mean_squared_error(actual, fitted))
-            r2 = r2_score(actual, fitted)
-
-        models_out.append({
-            "model": m_name,
-            "fitted": _series(data.index, fitted),
-            "forecast": _series(forecast_index, fc),
-            "metrics": {"MAE": mae, "MAPE": mape, "RMSE": rmse, "R2": r2, "Remark": _remark(mape),
-                        **_demand_metrics(actual, fitted)},
-        })
-
-        frame = pd.DataFrame(index=forecast_index)
+    download_frames = []
+    for m in result.models:
+        k = m.record["metrics"]
+        frame = pd.DataFrame(index=result.forecast_index)
         for col in label_columns:
             frame[col] = data[col].iloc[0]
-        frame["Model"] = m_name
-        frame["Forecast Qty"] = np.round(fc, 0)
-        frame["MAE"], frame["MAPE"] = round(float(mae), 2), round(float(mape), 2)
-        frame["RMSE"], frame["R²"] = round(float(rmse), 2), round(float(r2), 2)
+        frame["Model"] = m.record["model"]
+        frame["Forecast Qty"] = np.round(m.forecast, 0)
+        frame["MAE"], frame["MAPE"] = round(float(k["MAE"]), 2), round(float(k["MAPE"]), 2)
+        frame["RMSE"], frame["R²"] = round(float(k["RMSE"]), 2), round(float(k["R2"]), 2)
+        if result.n_test:
+            for key, label in (("TrainMAPE", "Train MAPE"), ("TestMAPE", "Test MAPE")):
+                v = m.split_metrics.get(key)
+                frame[label] = round(float(v), 2) if v is not None else None
         download_frames.append(frame)
 
     download_df = pd.concat(download_frames).reset_index().rename(columns={"index": "Date"})
@@ -572,15 +512,17 @@ def forecast(req: ForecastRequest):
     download_df.to_excel(excel_buffer, index=False, engine='openpyxl')
     state["forecast_excel"] = excel_buffer.getvalue()
 
-    # Save the run as a transaction (uploaded data x scenario) for the Dashboard
-    models_out = _clean(models_out)
-    scored = [m for m in models_out if m["metrics"]["MAPE"] is not None]
-    best_model = min(scored, key=lambda m: m["metrics"]["MAPE"])["model"] if scored else None
+    # Save the run as a transaction (uploaded data x scenario) for the Dashboard.
+    # With a test set, models are ranked by Test MAPE (accuracy on unseen data); otherwise by in-sample MAPE.
+    rank_key = result.rank_key
+    scored = [m for m in models_out if m["metrics"].get(rank_key) is not None]
+    best_model = min(scored, key=lambda m: m["metrics"][rank_key])["model"] if scored else None
     model_kpis = {m["model"]: _clean(_model_kpis(m, actual)) for m in models_out}
     if best_model:
         model_kpis[best_model]["IsBest"] = 1
-    settings = {"time_freq": time_freq, "missing_method": state.get("missing_method"),
-                "anomaly_strategy": state.get("anomaly_strategy"), "periods": req.periods}
+    settings = {"time_freq": inp.time_freq, "missing_method": state.get("missing_method"),
+                "anomaly_strategy": state.get("anomaly_strategy"), "periods": req.periods,
+                "test_size": req.testSize if result.n_test else 0}
     transaction_id = transactions_db.save_transaction(
         state["upload_id"], state.get("selection", {}), settings, req.models,
         _clean(_series(data.index, actual)), _clean(_data_kpis(actual)), models_out, best_model, model_kpis)
@@ -590,26 +532,27 @@ def forecast(req: ForecastRequest):
         "valueColumn": value_column,
         "actual": _series(data.index, actual),
         "models": models_out,
+        "split": result.split,
     })
 
 
 # ---------------------------------------------------------------- tab 6: dashboard (stored transactions)
 
 @app.get("/api/transactions")
-def list_transactions():
-    return _clean(transactions_db.list_transactions())
+async def list_transactions():
+    return _clean(await run_in_threadpool(transactions_db.list_transactions))
 
 
 @app.get("/api/transactions/{transaction_id}/dashboard")
-def transaction_dashboard(transaction_id: str):
-    result = transactions_db.get_dashboard(transaction_id)
+async def transaction_dashboard(transaction_id: str):
+    result = await run_in_threadpool(transactions_db.get_dashboard, transaction_id)
     if result is None:
         raise HTTPException(404, f"Transaction {transaction_id} not found.")
     return _clean(result)
 
 
 @app.get("/api/forecast/download/{sid}")
-def download_forecast(sid: str):
+async def download_forecast(sid: str):
     content = _require(_session(sid), "forecast_excel", "Run a forecast first.")
     return StreamingResponse(
         io.BytesIO(content),
