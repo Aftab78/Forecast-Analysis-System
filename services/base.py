@@ -1,5 +1,6 @@
 """Types shared by every model service, and the async runner that keeps training off the event loop."""
 import asyncio
+import weakref
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -60,15 +61,19 @@ class ModelSpec:
 # TensorFlow seeds are process-global and Lag-Llama temporarily patches torch.load, so two runs on the
 # same engine must not overlap. Statistical / ML / Prophet runs are independent and run in parallel.
 ENGINE_EXCLUSIVE = {"tensorflow", "torch"}
-_engine_locks: Dict[str, asyncio.Lock] = {}
+# asyncio locks belong to one event loop, so keep one set per loop (uvicorn uses a single loop; tests and
+# scripts that call asyncio.run() repeatedly get fresh locks instead of "bound to a different event loop")
+_engine_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[str, asyncio.Lock]]" = \
+    weakref.WeakKeyDictionary()
 
 
 def _lock(engine: str) -> Optional[asyncio.Lock]:
     if engine not in ENGINE_EXCLUSIVE:
         return None
-    if engine not in _engine_locks:
-        _engine_locks[engine] = asyncio.Lock()
-    return _engine_locks[engine]
+    locks = _engine_locks.setdefault(asyncio.get_running_loop(), {})
+    if engine not in locks:
+        locks[engine] = asyncio.Lock()
+    return locks[engine]
 
 
 async def run_model(spec: ModelSpec, inp: ModelInput, periods: int,
