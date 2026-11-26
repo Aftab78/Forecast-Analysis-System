@@ -53,11 +53,15 @@ UNIVARIATE_MODELS = {
     "Statistics Model": ["Holt-Winters", "ARIMA", "SARIMA"],
     "ML Model": ["Random Forest", "SV Regression", "XGboost Regression", "Voting Regression"],
     "DL Model": ["RNN", "CNN", "PROPHET", "LSTM"],
+    "Neural Forecast Model": ["NHITS", "NBEATS", "MLP", "TCN", "StemGNN", "DeepAR"],
     "Transformer Model": ["Lagllama", "Lagllama_Tuned"],
+    "LLM based Model": ["TimeGPT", "TimesFM", "Chronos", "TabPFN-TS", "Claude_Agent"],
 }
 MULTIVARIATE_MODELS = {
     "ML Model": ["Random Forest", "XGboost Regression", "Voting Regression"],
     "DL Model": ["RNN", "CNN", "PROPHET", "LSTM"],
+    "Neural Forecast Model": ["NHITS", "MLP", "TCN", "DeepAR"],   # NBEATS / StemGNN take no exogenous inputs
+    "LLM based Model": ["TimeGPT", "Claude_Agent"],                     # TimesFM / Chronos / TabPFN-TS are univariate
 }
 
 app = FastAPI(title="Time Series Forecasting System API")

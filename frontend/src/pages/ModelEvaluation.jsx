@@ -250,6 +250,9 @@ function AccuracyTable({ models, split, focusName, onFocus, sessionId }) {
           </>
         ) : 'Highlighted: lowest MAPE and highest R². Measured on the fitted (in-sample) period. Turn on the train/test split in Model Execution to measure accuracy on unseen data.'}
       </p>
+      {models.filter((x) => x.notes).map((x) => (
+        <p className="model-note small" key={`note-${x.model}`}><strong>{x.model}:</strong> {x.notes}</p>
+      ))}
       {failed.length > 0 && (
         <p className="muted small">Test MAPE unavailable for {failed.map(([name, msg]) => `${name} (${msg})`).join('; ')}.</p>
       )}

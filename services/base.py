@@ -45,6 +45,7 @@ class ModelOutput:
     fitted: Any
     # (MAE, MAPE, RMSE) measured by the model itself on its own hold-out (Lag-Llama); None = computed in-sample
     own_metrics: Optional[Tuple[float, float, float]] = None
+    notes: Optional[str] = None     # shown with the model's results (e.g. the Claude agent's model choice and rationale)
 
 
 @dataclass(frozen=True)
@@ -124,5 +125,6 @@ class ModelServiceResponse(BaseModel):
     forecast: List[SeriesPoint]
     fitted: List[SeriesPoint]
     test: Optional[List[SeriesPoint]] = None
+    notes: Optional[str] = None
     metrics: Dict[str, Any]
     split: Optional[Dict[str, Any]] = None

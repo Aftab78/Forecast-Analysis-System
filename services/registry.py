@@ -3,14 +3,19 @@ from typing import Dict, List
 
 from fastapi import APIRouter
 
-from services import (arima_service, cnn_service, holt_winters_service, lag_llama_service, lstm_service,
-                      prophet_service, random_forest_service, rnn_service, sarima_service, svr_service,
+from services import (arima_service, chronos_service, claude_agent_service, cnn_service, deepar_service,
+                      holt_winters_service, lag_llama_service, lstm_service, mlp_service, nbeats_service,
+                      nhits_service, prophet_service, random_forest_service, rnn_service, sarima_service,
+                      stemgnn_service, svr_service, tabpfn_service, tcn_service, timegpt_service, timesfm_service,
                       voting_service, xgboost_service)
 from services.base import ModelSpec
 
 SERVICE_MODULES = [holt_winters_service, arima_service, sarima_service,
                    random_forest_service, svr_service, xgboost_service, voting_service,
-                   rnn_service, cnn_service, prophet_service, lstm_service, lag_llama_service]
+                   rnn_service, cnn_service, prophet_service, lstm_service,
+                   nhits_service, nbeats_service, mlp_service, tcn_service, stemgnn_service, deepar_service,
+                   lag_llama_service,
+                   timegpt_service, timesfm_service, chronos_service, tabpfn_service, claude_agent_service]
 
 SPECS: Dict[str, ModelSpec] = {}
 for _module in SERVICE_MODULES:

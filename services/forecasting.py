@@ -156,6 +156,7 @@ def _score(out: ModelOutput, test_out, inp: ModelInput, forecast_index, n_test: 
         "fitted": series(inp.data.index, fitted),
         "forecast": series(forecast_index, fc),
         "test": test_series,
+        "notes": out.notes,
         "metrics": {"MAE": mae, "MAPE": mape, "RMSE": rmse, "R2": r2, "Remark": remark(mape),
                     **demand_metrics(actual, fitted), **split_metrics},
     }
