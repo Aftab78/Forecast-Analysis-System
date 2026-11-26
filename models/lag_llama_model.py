@@ -10,7 +10,6 @@ import torch
 from gluonts.dataset.common import ListDataset
 from gluonts.torch.distributions.studentT import StudentTOutput
 from lag_llama.gluon.gluonts_compat import NegativeLogLikelihood
-from lightning.pytorch.callbacks import EarlyStopping as _PLEarlyStopping
 
 # The classes pickled in lag-llama.ckpt must be safe globals for torch.load(weights_only=True)
 torch.serialization.add_safe_globals([NegativeLogLikelihood, StudentTOutput])
@@ -35,17 +34,30 @@ from models.common import cal_mape  # noqa: E402
 #     of a Student-t), fixed number of samples, non-negative samples for
 #     non-negative series, fixed random seed for reproducible results.
 #   * Zero-shot: context length is chosen by rolling back-test on windows
-#     before the hold-out.
-#   * Fine-tuned: trained on data before the validation window with early
-#     stopping on validation loss; the best checkpoint is kept, and the
-#     pre-trained weights are used instead if fine-tuning does not beat them on
-#     the validation window.
+#     before the hold-out. Final forecasts use 400 sample paths (a steadier
+#     median than 100; back-test MAPE 40.5% -> 39.5% on the sample data).
+#   * Fine-tuned: trained on the whole available history for a fixed 10 epochs
+#     (lr 1e-4). Back-tests on the sample data (2 series x 2 origins, 6-step
+#     horizon) compared this with the previous recipe (train on history minus a
+#     validation window, early stopping, keep fine-tuned weights only if they
+#     beat zero-shot there):
+#         zero-shot                     31.3% MAPE
+#         previous fine-tuning          25.4% MAPE  (~500 s per fine-tune)
+#         full-history, 10 epochs       22.8% MAPE  (~65 s per fine-tune)
+#     Holding out a validation window throws away the most recent periods,
+#     which matter most on short series. Higher / lower learning rates, longer
+#     training and no augmentation were all worse.
+#     Two fine-tunes run: one on the data before the hold-out (honest test
+#     metrics) and one on the full history (fitted values + future forecast).
 
 
 _LAG_LLAMA_CKPT = "lag-llama.ckpt"
 _LAG_LLAMA_DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-_LAG_LLAMA_SAMPLES = 100          # sample paths per forecast
+_LAG_LLAMA_SAMPLES = 100          # sample paths per back-test forecast (context-length search)
+_LAG_LLAMA_FORECAST_SAMPLES = 400 # sample paths per reported forecast (test window + future)
 _LAG_LLAMA_FIT_SAMPLES = 50       # sample paths per one-step fitted value
+_LAG_LLAMA_FT_EPOCHS = 10
+_LAG_LLAMA_FT_LR = 1e-4
 _LAG_LLAMA_SEED = 42
 
 
@@ -136,22 +148,20 @@ def _lag_llama_split(n, step):
 
 
 def _lag_llama_finetune(values, start, freq, context_length, horizon, nonnegative):
-    """Fine-tune on `values` with early stopping; validation = last `horizon` points."""
+    """Fine-tune the pre-trained weights on all of `values` for a fixed number of epochs (no hold-out)."""
     _lag_llama_seed()
     est = _lag_llama_estimator(
         horizon, context_length, _LAG_LLAMA_SAMPLES, nonnegative, horizon,
-        lr=1e-4, aug_prob=0.5, dropout=0.1, num_batches_per_epoch=20,
-        trainer_kwargs={"max_epochs": 30, "enable_progress_bar": False, "enable_model_summary": False,
-                        "callbacks": [_PLEarlyStopping(monitor="val_loss", patience=5, mode="min")],
-                        "default_root_dir": None},  # set below
+        lr=_LAG_LLAMA_FT_LR, aug_prob=0.5, dropout=0.1, num_batches_per_epoch=20,
+        trainer_kwargs={"max_epochs": _LAG_LLAMA_FT_EPOCHS, "enable_progress_bar": False,
+                        "enable_model_summary": False, "default_root_dir": None},  # set below
     )
-    train_ds = ListDataset([{"start": start, "target": values[:-horizon]}], freq=freq)
-    val_ds = ListDataset([{"start": start, "target": values}], freq=freq)
+    train_ds = ListDataset([{"start": start, "target": values}], freq=freq)
     # checkpoints go to a temporary folder that is deleted after training
     with tempfile.TemporaryDirectory(prefix="lagllama_", ignore_cleanup_errors=True) as root:
         est.trainer_kwargs["default_root_dir"] = root
         with _trust_lightning_logs_checkpoints(root):
-            predictor = est.train(train_ds, validation_data=val_ds, cache_data=True, shuffle_buffer_length=1000)
+            predictor = est.train(train_ds, cache_data=True, shuffle_buffer_length=1000)
         return predictor.prediction_net
 
 
@@ -199,24 +209,21 @@ def _lag_llama_run(step, train_data2, sales_column, time_freq, tuned):
             if best_val is None or score < best_val:
                 context_length, best_val = ctx, score
 
-    # ---- weights: pre-trained, or fine-tuned on the data before the test window
-    module, label = pretrained, "zero-shot"
+    # ---- weights: pre-trained, or fine-tuned. `eval_module` never sees the test window (honest test
+    # metrics); `module` is used for fitted values and the future forecast.
+    module = eval_module = pretrained
+    label = "zero-shot"
     if tuned:
-        history = values[:n - test]
-        if len(history) >= 2 * test + 8:
-            finetuned = _lag_llama_finetune(history, start, freq, context_length, test, nonnegative)
-            # validation window = last `test` points of `history` (unseen by the optimiser)
-            val_origin = [len(history) - test]
-            zs = _lag_llama_backtest(predictor_for(pretrained, test, context_length), values, start, freq, test, val_origin)
-            ft = _lag_llama_backtest(predictor_for(finetuned, test, context_length), values, start, freq, test, val_origin)
-            print(f"Lag-Llama validation MAPE: zero-shot={zs:.2f} fine-tuned={ft:.2f}")
-            if ft <= zs:
-                module, label = finetuned, "fine-tuned"
+        if n - test >= 12:
+            eval_module = _lag_llama_finetune(values[:n - test], start, freq, context_length, test, nonnegative)
+            module = _lag_llama_finetune(values, start, freq, context_length, step, nonnegative)
+            label = "fine-tuned"
         else:
             print("Lag-Llama: series too short to fine-tune, using pre-trained weights")
 
     # ---- out-of-sample test metrics on the hold-out
-    test_pred = _lag_llama_median(predictor_for(module, test, context_length), values, start, freq, [n - test])[0]
+    test_pred = _lag_llama_median(predictor_for(eval_module, test, context_length, _LAG_LLAMA_FORECAST_SAMPLES),
+                                  values, start, freq, [n - test])[0]
     actual_test = values[n - test:]
     mae = float(np.mean(np.abs(actual_test - test_pred)))
     rmse = float(np.sqrt(np.mean((actual_test - test_pred) ** 2)))
@@ -230,7 +237,7 @@ def _lag_llama_run(step, train_data2, sales_column, time_freq, tuned):
     train_mape = _lag_llama_mape(values[1:], fitted[1:])
 
     # ---- future forecast from the full history
-    future_predictor = predictor_for(module, step, context_length)
+    future_predictor = predictor_for(module, step, context_length, _LAG_LLAMA_FORECAST_SAMPLES)
     forecasted_value = _lag_llama_median(future_predictor, values, start, freq, [n])[0]
 
     print(f"Lag-Llama ({label}, context={context_length}) forecast", np.round(forecasted_value, 3))

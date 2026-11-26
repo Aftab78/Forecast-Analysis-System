@@ -1,19 +1,18 @@
-"""ARIMA service: (p, d, q) chosen by AIC grid search, then fit and forecast."""
+"""ARIMA service: Nixtla statsforecast AutoARIMA (orders chosen automatically, seasonal when possible)."""
 from fastapi import APIRouter
 
-from models.arima import ARIMA_Model, evaluate_arima_order
+from models.arima import ARIMA_Model
 from services.base import ModelInput, ModelOutput, ModelServiceRequest, ModelServiceResponse, ModelSpec
 from services.forecasting import serve
 
 
 def run(inp: ModelInput, periods: int) -> ModelOutput:
-    order = evaluate_arima_order(inp.y)
-    forecast, fit = ARIMA_Model(periods, inp.y, order)
-    return ModelOutput("ARIMA", forecast, fit.fittedvalues)
+    forecast, fitted, _ = ARIMA_Model(periods, inp.y, season_length=inp.period)
+    return ModelOutput("ARIMA", forecast, fitted)
 
 
-SPEC = ModelSpec(key="ARIMA", slug="arima", group="Statistics", engine="statsmodels",
-                 multivariate=False, run=run, summary="ARIMA with (p, d, q) chosen by AIC")
+SPEC = ModelSpec(key="ARIMA", slug="arima", group="Statistics", engine="statsforecast",
+                 multivariate=False, run=run, summary="AutoARIMA (Nixtla statsforecast)")
 router = APIRouter(prefix="/api/models", tags=["Statistics models"])
 
 

@@ -1,8 +1,10 @@
 # Python 3.12 - AI/ML Forecasting Application
 # Numerical Computing
+# numpy must stay < 2.2 for tensorflow 2.19.1
 numpy==1.26.4
 scipy==1.14.1
-pandas==2.2.3
+# pandas must stay < 3.0 for statsforecast (and the bundled lag_llama code); 2.3.3 also suits neuralforecast
+pandas==2.3.3
 
 # Visualization
 matplotlib==3.9.2
@@ -11,7 +13,9 @@ plotly
 openpyxl
 
 # Statistical Modeling
-statsmodels==0.14.4
+# statsforecast needs statsmodels >= 0.14.5
+statsmodels==0.15.0
+statsforecast==2.1.1
 
 # Machine Learning
 scikit-learn==1.5.2
