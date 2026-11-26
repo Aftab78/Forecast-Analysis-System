@@ -27,7 +27,7 @@ from statsmodels.tsa.seasonal import seasonal_decompose
 from statsmodels.tsa.stattools import acf, pacf
 
 from missing_handler import mean_case, median_case, mode_case, forward_fill_case, backward_fill_case
-from missing_handler import linear_interpolation_case, k_nearest_case, choose_best_method
+from missing_handler import linear_interpolation_case, k_nearest_case, random_forest_case, choose_best_method
 from holtwinter import additive
 from model_selection import forecast_model_selection_algorithm
 from models import cal_mape, evaluate_arima_order, evaluate_sarima_order
@@ -40,7 +40,7 @@ TEMPLATE_PATH = ROOT / "input" / "data_template.csv"
 FRONTEND_DIST = ROOT / "frontend" / "dist"
 
 MISSING_METHODS = ["Mean", "Median", "Mode", "Forward Fill", "Backward Fill", "Linear Interpolation",
-                   "K-Nearest", "Best Fill", "Drop Rows"]
+                   "K-Nearest", "Random Forest", "Best Fill", "Drop Rows"]
 OUTLIER_STRATEGIES = ["Do Nothing", "IQR Outliers", "Cap Outliers"]
 
 UNIVARIATE_MODELS = {
@@ -51,7 +51,7 @@ UNIVARIATE_MODELS = {
 }
 MULTIVARIATE_MODELS = {
     "ML Model": ["Random Forest", "XGboost Regression", "Voting Regression"],
-    "DL Model": ["RNN", "CNN", "LSTM"],
+    "DL Model": ["RNN", "CNN", "PROPHET", "LSTM"],
 }
 
 app = FastAPI(title="Time Series Forecasting System API")
@@ -325,7 +325,7 @@ def handle_missing(req: MissingRequest):
         handlers = {"Mean": mean_case, "Median": median_case, "Mode": mode_case,
                     "Forward Fill": forward_fill_case, "Backward Fill": backward_fill_case,
                     "Linear Interpolation": linear_interpolation_case, "K-Nearest": k_nearest_case,
-                    "Best Fill": choose_best_method}
+                    "Random Forest": random_forest_case, "Best Fill": choose_best_method}
         if req.method not in handlers:
             raise HTTPException(400, f"Unknown imputation method: {req.method}")
         handled = handlers[req.method](data)
@@ -504,7 +504,8 @@ def _run_models(model_type, forecast_periods, data, value_column, date_column, v
                                                                     date_column, time_freq)
         results.append(('Lag-llama-Tuned', forecast, fitted, (mae, mape, rmse)))
     if "PROPHET" in model_type:
-        forecast, _, fitted = PROPHET_Model(forecast_periods, end_date_obj, data, value_column, date_column, time_freq)
+        forecast, _, fitted = PROPHET_Model(forecast_periods, end_date_obj, data, value_column, date_column, time_freq,
+                                            value_columns=value_columns)
         results.append(('PROPHET', forecast, fitted, None))
     if "CNN" in model_type:
         forecast, _, fitted = CNN_Model(forecast_periods, end_date_obj, data, value_column, date_column)
