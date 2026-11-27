@@ -7,4 +7,6 @@ if not exist frontend\dist\index.html (
     call npm run build
     popd
 )
-.venv\Scripts\python.exe -m uvicorn api:app --port 8000
+set "PY=python"
+if exist .venv\Scripts\python.exe set "PY=.venv\Scripts\python.exe"
+"%PY%" -m uvicorn api:app --port 8000

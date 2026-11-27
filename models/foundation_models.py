@@ -1,23 +1,18 @@
-"""Pretrained time-series foundation models ("LLM models"): TimeGPT, Chronos-Bolt, TimesFM and TabPFN-TS.
+"""Pretrained transformer foundation models for time series: Chronos-Bolt and TimesFM.
 
-None of them is trained on the user's data: each forecasts zero-shot from the history it is given.
+Neither is trained on the user's data: each forecasts zero-shot from the history it is given.
 
-    TimeGPT     Nixtla's hosted model (`nixtla` SDK). Needs NIXTLA_API_KEY; the series is sent to Nixtla's API.
     Chronos     Amazon Chronos-Bolt (small), runs locally on CPU. Weights download once from Hugging Face.
     TimesFM     Google TimesFM 2.5 (200M), runs locally on CPU. Weights download once from Hugging Face.
-    TabPFN-TS   Prior Labs TabPFN for time series, local mode (regression on calendar / seasonal features).
-                Needs a one-time license acceptance (TABPFN_TOKEN) to download its weights; data stays local.
 
 Fitted values are one-step-ahead predictions: for every date, the forecast made from the history before it
-(prefixes are predicted in batches). TimesFM and TabPFN-TS are slow per fitted date on CPU, so they fit only
-the most recent 120 / 24 dates. Dates without a model fit use the previous actual (naive forecast), so
-in-sample MAPE is never flattered by copying the actual value itself.
+(prefixes are predicted in batches). TimesFM is slow per fitted date on CPU, so it fits only the most recent
+120 dates. Dates without a model fit use the previous actual (naive forecast), so in-sample MAPE is never
+flattered by copying the actual value itself.
 """
-import os
 import threading
 
 import numpy as np
-import pandas as pd
 
 from models import common  # noqa: F401  (warning filters)
 
@@ -61,38 +56,6 @@ def _prefixes(y, last=None):
 def _with_naive_head(start, values):
     """Fitted values for dates start..n-1, with NaN (-> naive fill) before `start`."""
     return [np.nan] * start + list(values)
-
-
-# ---------------------------------------------------------------- TimeGPT (Nixtla API)
-
-def TimeGPT_Model(step, train_data2, sales_column, time_freq, features=()):
-    api_key = os.environ.get("NIXTLA_API_KEY")
-    if not api_key:
-        raise RuntimeError("TimeGPT needs a Nixtla API key: set the NIXTLA_API_KEY environment variable "
-                           "and restart the backend (https://dashboard.nixtla.io).")
-    from nixtla import NixtlaClient
-
-    features = list(features or [])
-    data = train_data2[[sales_column] + features].astype(float)
-    y = data[sales_column].to_numpy()
-    df = pd.DataFrame({"unique_id": "series", "ds": pd.DatetimeIndex(data.index), "y": y})
-    for f in features:
-        df[f] = data[f].to_numpy()
-
-    client = NixtlaClient(api_key=api_key)
-    kwargs = {"hist_exog_list": features} if features else {}
-    try:
-        out = client.forecast(df=df, h=step, freq=time_freq, add_history=True, **kwargs)
-    except Exception as e:  # too little history for in-sample fitting: forecast only
-        if "history" not in str(e).lower() and "size" not in str(e).lower():
-            raise
-        out = client.forecast(df=df, h=step, freq=time_freq, **kwargs)
-    out["ds"] = pd.to_datetime(out["ds"])
-    by_date = out.set_index("ds")["TimeGPT"]
-    history = pd.DatetimeIndex(df["ds"])
-    fitted = by_date.reindex(history).to_numpy(dtype=float)
-    forecast = by_date[by_date.index > history[-1]].to_numpy(dtype=float)[:step]
-    return _finish(forecast, fitted, y)
 
 
 # ---------------------------------------------------------------- Chronos-Bolt (local)
@@ -145,46 +108,4 @@ def TimesFM_Model(step, train_data2, sales_column, time_freq):
         for i in range(0, len(ctx), _BATCH):
             point, _ = model.forecast(horizon=1, inputs=ctx[i:i + _BATCH])
             values.extend(point[:, 0].tolist())
-    return _finish(forecast, _with_naive_head(start, values), y)
-
-
-# ---------------------------------------------------------------- TabPFN-TS (local)
-
-_TABPFN_FIT_LAST = 24   # one TabPFN pass per fitted date: fit the most recent dates only
-
-_TABPFN_LICENSE = ("TabPFN-TS needs a one-time license acceptance before its weights can be downloaded: log in at "
-                   "https://ux.priorlabs.ai, accept the license (Licenses tab), copy your API key from "
-                   "https://ux.priorlabs.ai/account, set it as the TABPFN_TOKEN environment variable and restart "
-                   "the backend. Inference runs locally; your data is not sent to Prior Labs.")
-
-
-def _tabpfn():
-    import tabpfn_time_series as tts
-    return tts.TabPFNTSPipeline(tabpfn_mode=tts.TabPFNMode.LOCAL, compile=False)
-
-
-def TabPFN_Model(step, train_data2, sales_column, time_freq):
-    pipe = _cached("tabpfn", _tabpfn)
-    y = train_data2[sales_column].astype(float).to_numpy()
-    ts = pd.DatetimeIndex(train_data2.index)
-    context = pd.DataFrame({"item_id": "series", "timestamp": ts, "target": y}).tail(_MAX_CONTEXT)
-
-    start = max(2, len(y) - _TABPFN_FIT_LAST)   # each prefix needs a couple of rows to learn from
-    prefixes = pd.concat([pd.DataFrame({"item_id": f"fit_{i}", "timestamp": ts[max(0, i - _MAX_CONTEXT):i],
-                                        "target": y[max(0, i - _MAX_CONTEXT):i]}) for i in range(start, len(y))])
-    try:
-        from tabpfn.errors import TabPFNLicenseError
-    except ImportError:   # older tabpfn
-        TabPFNLicenseError = ()
-    try:
-        out = pipe.predict_df(context, prediction_length=step, quantiles=[0.5])
-        fit_out = pipe.predict_df(prefixes, prediction_length=1, quantiles=[0.5]) if len(prefixes) else None
-    except TabPFNLicenseError as e:
-        raise RuntimeError(_TABPFN_LICENSE) from e
-
-    forecast = out["target"].to_numpy(dtype=float)[:step]
-    values = []
-    if fit_out is not None:
-        by_item = fit_out["target"].groupby(level=0).first()
-        values = [float(by_item.get(f"fit_{i}", np.nan)) for i in range(start, len(y))]
     return _finish(forecast, _with_naive_head(start, values), y)

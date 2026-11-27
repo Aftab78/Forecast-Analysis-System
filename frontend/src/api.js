@@ -1,8 +1,8 @@
 // Thin client for the FastAPI backend (api.py).
 
 const BACKEND_DOWN =
-  'Cannot reach the backend server on port 8000. Start it from the project folder with: ' +
-  '.venv\\Scripts\\python.exe -m uvicorn api:app --port 8000 (wait for "Application startup complete"), then retry.'
+  'Cannot reach the backend server on port 8000. It starts automatically with "npm run dev" ' +
+  '(or startapp_react.bat) and may still be loading. Wait for "Application startup complete" in the terminal, then retry.'
 
 async function request(path, options = {}) {
   let res
