@@ -24,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from scipy.stats import gaussian_kde
+from scipy.stats import gaussian_kde, pearsonr, spearmanr
 from statsmodels.tsa.seasonal import seasonal_decompose
 from statsmodels.tsa.stattools import acf, pacf
 
@@ -51,14 +51,16 @@ OUTLIER_STRATEGIES = ["Do Nothing", "IQR Outliers", "Cap Outliers"]
 
 UNIVARIATE_MODELS = {
     "Statistics Model": ["Holt-Winters", "ARIMA", "SARIMA"],
-    "ML Model": ["Random Forest", "SV Regression", "XGboost Regression", "Voting Regression"],
-    "DL Model": ["RNN", "CNN", "PROPHET", "LSTM"],
+    "Regression Model": ["Linear Regression", "Poly Regression"],
+    "ML Model": ["Random Forest", "SV Regression", "XGboost Regression", "Voting Regression", "PROPHET",
+                 "SilverKite"],
+    "DL Model": ["RNN", "CNN", "LSTM"],
     "Neural Forecast Model": ["NHITS", "NBEATS", "MLP", "TCN", "StemGNN", "DeepAR"],
     "Transformer Model": ["Lagllama", "Lagllama_Tuned", "Chronos", "TimesFM"],
 }
 MULTIVARIATE_MODELS = {
-    "ML Model": ["Random Forest", "XGboost Regression", "Voting Regression"],
-    "DL Model": ["RNN", "CNN", "PROPHET", "LSTM"],
+    "ML Model": ["Random Forest", "XGboost Regression", "Voting Regression", "PROPHET"],
+    "DL Model": ["RNN", "CNN", "LSTM"],
     "Neural Forecast Model": ["NHITS", "MLP", "TCN", "DeepAR"],   # NBEATS / StemGNN take no exogenous inputs
 }
 
@@ -403,6 +405,96 @@ def _analysis(sid: str):
         "histogram": [{"bin": f"{edges[i]:.1f}-{edges[i + 1]:.1f}", "center": centers[i], "count": counts[i],
                        "kde": kde[i]} for i in range(len(counts))],
     })
+
+
+# ---------------------------------------------------------------- tab 4: demand driver correlation
+
+CORR_MAX_LAG = 12
+
+
+def _corr_strength(r):
+    a = abs(r) if r is not None and np.isfinite(r) else 0
+    return "Strong" if a >= 0.7 else "Moderate" if a >= 0.4 else "Weak" if a >= 0.2 else "Negligible"
+
+
+def _safe_corr(fn, x, y):
+    """(coefficient, p-value) on the rows where both are present; (None, None) if undefined."""
+    mask = x.notna() & y.notna()
+    if mask.sum() < 3 or x[mask].nunique() < 2 or y[mask].nunique() < 2:
+        return None, None
+    r, p = fn(x[mask], y[mask])
+    return (float(r), float(p)) if np.isfinite(r) else (None, None)
+
+
+def _driver_frame(state):
+    """Cleaned target joined (by date) with every numeric feature column of the selected series."""
+    info = state["info"]
+    cleaned = _require(state, "cleaned_data", "Please clean data in the 'Anomaly Handling' tab.")
+    value_column, date_column = info["valueColumn"], info["dateColumn"]
+    raw = state["raw"]
+    if info["hierarchical"]:
+        sel = state.get("selection") or {}
+        raw = raw[(raw[info["regionColumn"]].astype(str) == str(sel.get("region"))) &
+                  (raw[info["skuColumn"]].astype(str) == str(sel.get("sku"))) &
+                  (raw[info["typeColumn"]].astype(str) == str(sel.get("type")))]
+    options = info.get("featureOptions", [])
+    numeric = [f for f in options if pd.api.types.is_numeric_dtype(raw[f])]
+    skipped = [f for f in options if f not in numeric]
+    feats = raw[[date_column] + numeric].copy()
+    feats[date_column] = pd.to_datetime(feats[date_column], format="%d-%m-%Y", errors="coerce")
+    feats = feats.dropna(subset=[date_column]).groupby(date_column).mean()
+    frame = cleaned[[value_column]].join(feats, how="left")
+    return frame, value_column, numeric, skipped
+
+
+def _correlation(sid: str):
+    state = _session(sid)
+    frame, target, numeric, skipped = _driver_frame(state)
+    y = frame[target].astype(float)
+    selected = set(state.get("features") or [])
+    max_lag = max(0, min(CORR_MAX_LAG, len(frame) // 5))   # long lags on short series are mostly noise
+
+    drivers = []
+    for f in numeric:
+        x = frame[f].astype(float)
+        r, p = _safe_corr(pearsonr, x, y)
+        rho, _ = _safe_corr(spearmanr, x, y)
+        r_change, p_change = _safe_corr(pearsonr, x.diff(), y.diff())
+        # Lead/lag: feature k periods earlier against demand now (k > 0 = the feature leads demand)
+        # Bonferroni: testing max_lag + 1 lags at 5% each would turn up a chance "lead" far too often
+        lag_alpha = 0.05 / (max_lag + 1)
+        lags = []
+        for k in range(max_lag + 1):
+            rk, pk = _safe_corr(pearsonr, x.shift(k), y)
+            lags.append({"lag": k, "value": rk, "significant": pk is not None and pk < lag_alpha})
+        # strongest significant lag only: an insignificant "best" lag would be chance, not a lead time
+        valid = [l for l in lags if l["value"] is not None and l["significant"]]
+        best = max(valid, key=lambda l: abs(l["value"])) if valid else None
+        drivers.append({
+            "feature": f, "pearson": r, "pValue": p, "significant": p is not None and p < 0.05,
+            "spearman": rho, "changeCorr": r_change,
+            "changeSignificant": p_change is not None and p_change < 0.05,
+            "strength": _corr_strength(r), "direction": None if r is None else ("Positive" if r >= 0 else "Negative"),
+            "bestLag": best["lag"] if best else None, "bestLagCorr": best["value"] if best else None,
+            "observations": int((x.notna() & y.notna()).sum()), "missing": int(x.isna().sum()),
+            "selected": f in selected, "lags": lags,
+            "scatter": [{"date": d.strftime("%Y-%m-%d"), "x": xv, "y": yv}
+                        for d, xv, yv in zip(frame.index, x, y) if pd.notna(xv) and pd.notna(yv)],
+        })
+    drivers.sort(key=lambda d: -abs(d["pearson"]) if d["pearson"] is not None else 1)
+
+    cols = [target] + numeric
+    matrix = frame[cols].astype(float).corr() if numeric else pd.DataFrame()
+    return _clean({
+        "target": target, "observations": int(y.notna().sum()), "maxLag": max_lag,
+        "drivers": drivers, "skipped": skipped,
+        "matrix": {"columns": cols, "values": matrix.values.tolist() if numeric else []},
+    })
+
+
+@app.get("/api/correlation/{sid}")
+async def correlation(sid: str):
+    return await run_in_threadpool(_correlation, sid)
 
 
 # ---------------------------------------------------------------- tab 5: forecasting

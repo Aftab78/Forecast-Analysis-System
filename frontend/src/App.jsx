@@ -185,6 +185,7 @@ export default function App() {
           {page === 'features' && (
             <FeatureEngineering upload={upload} selection={selection} dataResult={dataResult}
               onSelectionChange={handleSelection} analysis={analysisState} ready={Boolean(readyVersion)}
+              sessionId={sessionId} version={readyVersion}
               valueColumn={valueColumn} busy={busy} onNext={() => go('execute')} onBack={() => go('clean')} />
           )}
           {/* Kept mounted so the model selection and a running forecast survive page switches */}

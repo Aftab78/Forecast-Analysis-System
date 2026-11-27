@@ -44,6 +44,7 @@ export const api = {
   missing: (sessionId, method) => postJson('/missing', { sessionId, method }),
   anomaly: (sessionId, strategy) => postJson('/anomaly', { sessionId, strategy }),
   analysis: (sessionId) => request(`/analysis/${sessionId}`),
+  correlation: (sessionId) => request(`/correlation/${sessionId}`),
   forecastOptions: (sessionId) => request(`/forecast/options/${sessionId}`),
   forecast: (sessionId, periods, models, testSize = 0, runId = null) =>
     postJson('/forecast', { sessionId, periods, models, testSize, runId }),

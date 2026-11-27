@@ -3,10 +3,12 @@ import {
 } from 'recharts'
 import { ChartCard, fmt, TimeLineChart } from '../components/charts.jsx'
 import Icon from '../components/Icon.jsx'
+import DriverCorrelation from './DriverCorrelation.jsx'
 import { Card, CheckList, Empty, ErrorBox, Loading, Status } from '../components/ui.jsx'
 
 export default function FeatureEngineering({
   upload, selection, dataResult, onSelectionChange, analysis, ready, valueColumn, busy, onNext, onBack,
+  sessionId, version,
 }) {
   if (!upload || !selection) {
     return (
@@ -89,6 +91,9 @@ export default function FeatureEngineering({
           </Card>
         </div>
       </div>
+
+      <DriverCorrelation sessionId={sessionId} version={version} selectedFeatures={selection.features}
+        timeFreq={dataResult?.timeFreq} />
 
       {result && (
         <>

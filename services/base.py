@@ -52,7 +52,7 @@ class ModelOutput:
 class ModelSpec:
     key: str                         # model name used by the UI / ForecastRequest.models, e.g. "ARIMA"
     slug: str                        # URL path segment: POST /api/models/{slug}
-    group: str                       # "Statistics" | "Machine Learning" | "Deep Learning" | "Transformer"
+    group: str                       # "Statistics" | "Regression" | "Machine Learning" | "Deep Learning" | "Transformer"
     engine: str                      # runs of the same engine are serialised (see ENGINE_EXCLUSIVE)
     multivariate: bool               # True if the model can use feature columns
     run: Callable[[ModelInput, int], ModelOutput] = field(compare=False)

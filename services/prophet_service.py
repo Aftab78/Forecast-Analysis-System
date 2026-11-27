@@ -12,9 +12,9 @@ def run(inp: ModelInput, periods: int) -> ModelOutput:
     return ModelOutput("PROPHET", forecast, fitted)
 
 
-SPEC = ModelSpec(key="PROPHET", slug="prophet", group="Deep Learning", engine="prophet",
+SPEC = ModelSpec(key="PROPHET", slug="prophet", group="Machine Learning", engine="prophet",
                  multivariate=True, run=run, summary="Prophet with back-test tuning and demand drivers")
-router = APIRouter(prefix="/api/models", tags=["Deep learning models"])
+router = APIRouter(prefix="/api/models", tags=["Machine learning models"])
 
 
 @router.post(f"/{SPEC.slug}", response_model=ModelServiceResponse, summary=SPEC.summary)
