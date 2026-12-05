@@ -1,7 +1,0 @@
-# SilverKite (LinkedIn greykite) runs in its own environment, .venv-greykite (Python 3.11):
-# greykite pins pandas<2, numpy 1.26, scikit-learn 1.3 and holidays 0.13, which conflict with requirements.txt.
-# Create it with scripts\setup_silverkite_env.bat
-greykite==1.1.0
-matplotlib==3.8.4   # greykite imports matplotlib.cm.get_cmap, removed in 3.9
-# After installing, the setup script uninstalls osqp and qdldl: their native modules crash Python on load on
-# Windows, and SilverKite's default fit does not use them (cvxpy falls back to CLARABEL / SCS / SCIPY).
